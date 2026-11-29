@@ -169,6 +169,23 @@
   .dt a { color:var(--blue); cursor:pointer; font-size:13px; margin-left:8px; }
   .dt a.sure { color:#fff; background:var(--red); padding:2px 8px; border-radius:6px; text-decoration:none; }
   #deskMain .panel { max-width:560px; margin-left:auto; }
+  .fresh { font-size:12px; color:var(--muted); margin-top:4px; }
+  .fresh.stale { color:var(--amber); }
+  .yay { position:fixed; inset:0; z-index:50; background:rgba(8,72,74,.92); display:flex; align-items:center; justify-content:center; animation:yayin .18s ease-out; }
+  .yay.hide { display:none !important; }
+  .yay.ret { background:rgba(138,82,8,.92); }
+  .yaycard { text-align:center; color:#fff; padding:24px; max-width:420px; }
+  .yaycheck svg { width:120px; height:120px; }
+  .yaycheck circle { fill:none; stroke:#f5c445; stroke-width:3; stroke-dasharray:151; stroke-dashoffset:151; animation:yaydraw .45s ease-out forwards; }
+  .yaycheck path { fill:none; stroke:#fff; stroke-width:4.5; stroke-linecap:round; stroke-linejoin:round; stroke-dasharray:40; stroke-dashoffset:40; animation:yaydraw .3s .35s ease-out forwards; }
+  .yaytitle { font-size:34px; font-weight:700; margin-top:10px; letter-spacing:.3px; }
+  .yayamt { font-size:26px; font-weight:600; margin-top:6px; color:#f5c445; }
+  .yaysub { font-size:17px; margin-top:8px; opacity:.92; line-height:1.4; }
+  .yayundo { margin-top:22px; background:transparent; color:#fff; border:1.5px solid rgba(255,255,255,.7); border-radius:24px; padding:10px 28px; font-size:16px; cursor:pointer; }
+  .yaytap { margin-top:16px; font-size:13px; opacity:.7; }
+  @keyframes yaydraw { to { stroke-dashoffset:0; } }
+  @keyframes yayin { from { opacity:0; transform:scale(1.04); } to { opacity:1; transform:none; } }
+  @media (prefers-reduced-motion: reduce) { .yay, .yaycheck circle, .yaycheck path { animation:none; stroke-dashoffset:0; } }
   .sendchip { font-size:12px; color:var(--muted); background:var(--card); border:1px solid var(--line); border-radius:12px; padding:3px 9px; }
   .qerr { background:var(--red-bg); color:var(--red); border-radius:10px; padding:10px 12px; font-size:14px; margin:0 0 8px; }
   .qerr .row { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:4px 0; }
@@ -251,6 +268,7 @@
       </div>
       <div class="bar" style="margin:6px 0 2px;"><div id="barFill"></div></div>
       <div id="afterTxt" class="muted"></div>
+      <div id="freshTxt" class="fresh"></div>
     </div>
 
     </div><div class="colR">
@@ -281,6 +299,18 @@
       <div class="desk-hint" style="text-align:center;margin-top:6px;">Press Enter to save · paste a screenshot to attach it</div>
     </div>
     </div></div>
+  </div>
+
+  <!-- BIG "SAVED" CONFIRMATION -->
+  <div id="yay" class="yay hide" role="status" aria-live="assertive">
+    <div class="yaycard">
+      <div class="yaycheck"><svg viewBox="0 0 52 52" aria-hidden="true"><circle cx="26" cy="26" r="24"/><path d="M15 27 l8 8 l15 -17"/></svg></div>
+      <div class="yaytitle" id="yayTitle">Saved!</div>
+      <div class="yayamt" id="yayAmt"></div>
+      <div class="yaysub" id="yaySub"></div>
+      <button class="yayundo" id="yayUndo">Undo</button>
+      <div class="yaytap">Tap anywhere to continue</div>
+    </div>
   </div>
 
   <!-- COMPUTER LAYOUT: one quick line -->
@@ -465,15 +495,18 @@ function readCache() { try { return JSON.parse(localStorage.getItem(CACHE_KEY) |
 function writeCache(d) { try { localStorage.setItem(CACHE_KEY, JSON.stringify(d)); } catch (e) {} }
 function clearCache() { try { localStorage.removeItem(CACHE_KEY); } catch (e) {} }
 
-var cached = readCache();
+var cached = readCache(), lastTry = 0;
+try { lastFresh = Number(localStorage.getItem(CACHE_KEY + '_t')) || 0; } catch (e) {}
 setTimeout(function () {
   if (!LINK) { $('nsMsg').textContent = 'Open your private link from Mushky (she\'ll text or email it to you).'; show('notset'); return; }
   if (cached && cached.user && !D) init(cached);
   loadFresh();
 }, 0);  // after the whole script is ready
 function loadFresh() {
+ lastTry = Date.now();
  google.script.run.withSuccessHandler(function (fresh) {
-  writeCache(fresh);
+  lastFresh = Date.now(); refreshFailed = false; try { localStorage.setItem(CACHE_KEY + '_t', String(lastFresh)); } catch (e) {}
+  writeCache(fresh); setTimeout(renderFresh, 0);
   if (!D || D.user.email !== fresh.user.email) { init(fresh); processQueue(); return; }
   // same person: swap in fresh numbers without disturbing what she's typing
   qAll().then(function (list) { fresh.events.forEach(function (ev) { list.forEach(function (x) { if (x.event === ev.name && x.status !== 'error') ev.spent += x.amount; }); }); renderBudget(); });
@@ -484,6 +517,7 @@ function loadFresh() {
   renderAvatar(); renderTop(); renderEvents(); renderStores();
   processQueue();
 }).withFailureHandler(function (e) {
+  refreshFailed = true; renderFresh();
   if (!D && LINK) $('loading').innerHTML = 'Yiddishe Gelt<br>' + (e.offline ? 'No connection. Open again when you have signal.' : esc(e.message));
  }).getInitData();
 }
@@ -612,6 +646,26 @@ function renderEvents() {
   $('allEv').onclick = function () { openEventScreen(false); };
   renderBudget();
 }
+/* ---------- how fresh are the numbers ---------- */
+var lastFresh = 0, refreshFailed = false;
+function ago(t) {
+  if (!t) return 'not yet';
+  var s = (Date.now() - t) / 1000;
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + ' min ago';
+  if (s < 86400) return Math.round(s / 3600) + (s < 5400 ? ' hour ago' : ' hours ago');
+  var d = new Date(t); return (d.getMonth() + 1) + '/' + d.getDate();
+}
+function freshText() {
+  return refreshFailed ? '⚠ Couldn\'t update. These numbers are from ' + ago(lastFresh) + '.' : 'Updated ' + ago(lastFresh);
+}
+function renderFresh() {
+  var el = $('freshTxt'); if (!el) return;
+  el.textContent = freshText(); el.classList.toggle('stale', refreshFailed);
+  if (window.DESK && $('dFresh')) { $('dFresh').textContent = freshText(); $('dFresh').classList.toggle('stale', refreshFailed); }
+}
+setInterval(renderFresh, 30000);
+
 function renderBudget() {
   var e = S.event && eventByName(S.event);
   if (!e) { $('budgetBox').classList.add('hide'); return; }
@@ -833,6 +887,7 @@ $('saveBtn').onclick = function () {
   var left = e.budget - e.spent;
   lastSaved = { appId: appId, event: e.name, amount: signed };
   showToast((S.isReturn ? '✓ Return saved. ' : '✓ Saved. ') + e.name + (e.budget ? (left >= 0 ? ' has ' + money(left) + ' left.' : ' is ' + money(-left) + ' over.') : '.'), true);
+  celebrate(signed, e.name, e.budget ? (left >= 0 ? money(left) + ' left in the budget' : money(-left) + ' over budget') : '', S.isReturn);
   // back to a blank screen for the next one
   $('amount').value = ''; $('item').value = ''; $('orderNo').value = ''; $('otherStore').value = ''; $('starOther').checked = false;
   S.store = null; S.other = false; S.receiptId = null; S.photo = null; S.isReturn = false; setReceipt('', ''); renderReturn();
@@ -947,6 +1002,33 @@ function renderReturn() {
 }
 $('retBtn').onclick = function () { S.isReturn = !S.isReturn; renderReturn(); };
 
+/* ---------- big "Saved!" confirmation ---------- */
+var yayTimer = null;
+function celebrate(amount, eventName, leftText, isReturn) {
+  $('yayTitle').textContent = isReturn ? 'Return saved!' : 'Saved!';
+  $('yayAmt').textContent = (isReturn ? '−' : '') + money(Math.abs(amount));
+  $('yaySub').innerHTML = esc(eventName) + (leftText ? '<br>' + esc(leftText) : '');
+  $('yay').classList.toggle('ret', !!isReturn);
+  $('yay').classList.remove('hide');
+  // restart the check animation each time
+  var svg = document.querySelector('.yaycheck svg'); svg.parentNode.replaceChild(svg.cloneNode(true), svg);
+  try { if (navigator.vibrate) navigator.vibrate([40, 60, 40]); } catch (e) {}
+  clearTimeout(yayTimer);
+  yayTimer = setTimeout(closeYay, 2200);
+}
+function closeYay() {
+  clearTimeout(yayTimer); $('yay').classList.add('hide');
+  if (window.DESK && $('dEvent')) $('dEvent').focus();
+}
+$('yay').onclick = function (ev) { if (ev.target.id !== 'yayUndo') closeYay(); };
+$('yayUndo').onclick = function (ev) { ev.stopPropagation(); closeYay(); undoLast(); };
+// any key closes it (so typing the next one can start right away); Enter/Escape just close it
+document.addEventListener('keydown', function (ev) {
+  if ($('yay').classList.contains('hide')) return;
+  if (ev.key === 'Escape' || ev.key === 'Enter') ev.preventDefault();
+  closeYay();
+}, true);
+
 /* ---------- toast + undo ---------- */
 function showToast(text, undo) {
   $('toast').innerHTML = '<span>' + esc(text) + '</span>' + (undo ? '<span class="undo" id="undoBtn">Undo</span>' : '');
@@ -1054,15 +1136,28 @@ $('edDelete').onclick = function () {
 };
 // re-read budgets and totals after an edit or delete, keeping what's on the main screen
 function refreshTotals() {
+  lastTry = Date.now();
   google.script.run.withSuccessHandler(function (data) {
     if (!data || data.error) return;
+    lastFresh = Date.now(); refreshFailed = false; try { localStorage.setItem(CACHE_KEY + '_t', String(lastFresh)); } catch (e) {}
+    if (data.cards) { D.cards = data.cards; D.commonStores = data.commonStores; }
     qAll().then(function (list) {
       // keep counting entries that haven't reached the sheet yet
       data.events.forEach(function (ev) { list.forEach(function (x) { if (x.event === ev.name && x.status !== 'error') ev.spent += x.amount; }); });
-      D.events = data.events; writeCache(D); renderEvents();
+      D.events = data.events; writeCache(D); renderEvents(); renderFresh();
+      if (window.DESK && window.renderDBud) renderDBud();
     });
-  }).getInitData();
+  }).withFailureHandler(function () { refreshFailed = true; renderFresh(); }).getInitData();
 }
+// fresh numbers whenever she comes back to the app, and every minute while it's open
+function refreshSoon() {
+  if (!D || !LINK || document.visibilityState === 'hidden') return;
+  if (Date.now() - lastTry < 15000) return;
+  refreshTotals();
+}
+window.addEventListener('focus', refreshSoon);
+window.addEventListener('pageshow', refreshSoon);
+setInterval(refreshSoon, 60000);
 
 /* ---------- computer extras ---------- */
 var isDesk = window.matchMedia && window.matchMedia('(pointer: fine)').matches;
@@ -1081,7 +1176,7 @@ document.addEventListener('paste', function (ev) {
 document.addEventListener('visibilitychange', function () {
   if (document.visibilityState !== 'visible' || !D) return;
   renderTop(); processQueue();
-  if (Date.now() - loadedAt > 5 * 60 * 1000) { loadedAt = Date.now(); refreshTotals(); }
+  refreshSoon();
 });
 
 /* ---------- coin sound (opt-in, remembered on this phone) ---------- */
@@ -1263,14 +1358,15 @@ function renderDRet() {
 // the always-visible budget line under the row
 function renderDBud() {
   var e = findEvent($('dEvent').value);
+  setTimeout(renderFresh, 0);
   if (!e) { $('dBud').innerHTML = $('dEvent').value.trim() ? 'Pick an event from the list.' : 'Pick an event to see its budget.'; return; }
   var amt = (parseFloat($('dAmount').value) || 0) * (dRetOn ? -1 : 1);
-  if (!e.budget) { $('dBud').innerHTML = '<b>' + esc(e.name) + '</b>: no budget set · ' + money(e.spent) + ' spent so far'; return; }
+  if (!e.budget) { $('dBud').innerHTML = '<b>' + esc(e.name) + '</b>: no budget set · ' + money(e.spent) + ' spent so far<div id="dFresh" class="fresh"></div>'; return; }
   var left = e.budget - e.spent, after = left - amt, pct = Math.min(100, Math.max(0, (e.spent + amt) / e.budget * 100));
   var col = after < 0 ? 'var(--red)' : pct >= 90 ? 'var(--amber)' : 'var(--blue)';
   $('dBud').innerHTML = '<b>' + esc(e.name) + '</b>: <b>' + (left >= 0 ? money(left) + ' left' : money(-left) + ' over') + '</b> of ' + money0(e.budget) +
     (amt ? ' &nbsp;→&nbsp; after this: <b style="color:' + col + '">' + (after >= 0 ? money(after) + ' left' : money(-after) + ' over budget') + '</b>' : '') +
-    '<div class="bar"><div style="width:' + pct + '%;height:6px;background:' + col + '"></div></div>';
+    '<div class="bar"><div style="width:' + pct + '%;height:6px;background:' + col + '"></div></div><div id="dFresh" class="fresh"></div>';
 }
 function deskSave() {
   var e = findEvent($('dEvent').value);
@@ -1345,6 +1441,25 @@ function renderToday() {
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   navigator.serviceWorker.register('sw.js').catch(function () {});
+  // the helper tells us when a newer version of the app was just downloaded
+  navigator.serviceWorker.addEventListener('message', function (ev) {
+    if (!ev.data || ev.data.type !== 'updated') return;
+    var busy = (DESK ? ($('dAmount').value || $('dItem').value || $('dEvent').value) : ($('amount').value || $('item').value)) || S.photo;
+    if (!busy) location.reload();
+    else window.addEventListener('focus', function once() { window.removeEventListener('focus', once); location.reload(); });
+  });
+  // a moment after opening (and whenever she comes back), see if a newer version was saved since this screen loaded
+  var openedAt = Date.now();
+  var checkUpdate = function () {
+    if (!window.caches) return;
+    caches.match('./__updated').then(function (r) { return r ? r.text() : '0'; }).then(function (t) {
+      if (Number(t) <= openedAt) return;
+      var busy = (DESK ? ($('dAmount').value || $('dItem').value || $('dEvent').value) : ($('amount').value || $('item').value)) || S.photo;
+      if (!busy) location.reload();
+    }).catch(function () {});
+  };
+  setTimeout(checkUpdate, 2500); setTimeout(checkUpdate, 7000);
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') checkUpdate(); });
 }
 
 function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
