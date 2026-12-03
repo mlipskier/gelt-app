@@ -445,9 +445,18 @@ try { if (LINK) localStorage.setItem('yg_link', JSON.stringify(LINK)); else LINK
 function api(action, data) {
   if (!LINK) return Promise.reject(new Error('No link'));
   var body = Object.assign({ action: action, code: LINK.k }, data || {});
+  // never wait forever: a request that hangs (sleep, bad wifi) is cancelled and counts as "try again"
+  var ctrl = window.AbortController ? new AbortController() : null;
+  var limit = action === 'save' || action === 'scan' ? 45000 : 25000;
+  var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, limit) : null;
   return fetch('https://script.google.com/macros/s/' + LINK.s + '/exec', {
-    method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), redirect: 'follow'
-  }).then(function (r) { return r.json(); }, function () {
+    method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), redirect: 'follow',
+    signal: ctrl ? ctrl.signal : undefined
+  }).then(function (r) {
+    clearTimeout(timer);
+    return r.json().catch(function () { var e = new Error('The sheet didn\'t answer properly.'); e.offline = true; throw e; });
+  }, function () {
+    clearTimeout(timer);
     var e = new Error('No connection right now.'); e.offline = true; throw e;
   }).then(function (r) {
     if (r && r.error) {
@@ -919,10 +928,10 @@ function qPut(x) { return qTx('readwrite', function (s) { return s.put(x); }); }
 function qDel(id) { return qTx('readwrite', function (s) { return s.delete(id); }); }
 function qAll() { return qTx('readonly', function (s) { return s.getAll(); }).then(function (a) { return (a || []).sort(function (x, y) { return x.at - y.at; }); }); }
 
-var sending = false, inflight = null, undoAfterSend = {}, retryTimer = null;
+var sending = false, inflight = null, undoAfterSend = {}, retryTimer = null, sendStart = 0, retryWait = 5000;
 function processQueue() {
   if (sending || !LINK) return;
-  sending = true;
+  sending = true; sendStart = Date.now();
   qAll().then(function (list) {
     var next = list.filter(function (x) { return x.status !== 'error'; })[0];
     renderQueue(list);
@@ -934,11 +943,19 @@ function processQueue() {
         if (ev && typeof r.spent === 'number') { ev.spent = r.spent + pendingFor(list, next); writeCache(D); renderBudget(); }
         if (undoAfterSend[next.appId]) { delete undoAfterSend[next.appId]; api('delete', { appId: next.appId }).then(refreshTotals, function () {}); }
         if (window.deskAfterSend) deskAfterSend();
+        retryWait = 5000;
         sending = false; inflight = null; processQueue();
       });
     }, function (err) {
       sending = false; inflight = null;
-      if (err.offline) { renderQueue(list); clearTimeout(retryTimer); retryTimer = setTimeout(processQueue, 15000); return; }
+      if (err.offline) {
+        // one entry that won't go through must not hold up the others: after 2 tries it moves to the back of the line
+        next.tries = (next.tries || 0) + 1;
+        var others = list.filter(function (x) { return x.status !== 'error' && x.appId !== next.appId; }).length;
+        var again = function () { renderQueue(); clearTimeout(retryTimer); retryTimer = setTimeout(processQueue, others ? 500 : retryWait); retryWait = Math.min(retryWait * 2, 60000); };
+        if (next.tries >= 2 && others) { next.at = Date.now(); next.tries = 0; qPut(next).then(again, again); } else qPut(next).then(again, again);
+        return;
+      }
       if (err.message === 'badCode') return;
       next.status = 'error'; next.msg = err.message;
       qPut(next).then(function () { renderQueue(); processQueue(); });
@@ -955,11 +972,17 @@ function renderQueue(list) {
   var waiting = list.filter(function (x) { return x.status !== 'error'; }), bad = list.filter(function (x) { return x.status === 'error'; });
   $('sendChip').classList.toggle('hide', !waiting.length);
   $('sendChip').textContent = navigator.onLine === false ? '⏳ ' + waiting.length + ' waiting for signal' : '⏳ Sending ' + waiting.length;
-  $('qErr').classList.toggle('hide', !bad.length);
-  $('qErr').innerHTML = bad.map(function (x) {
+  var oldest = waiting.reduce(function (m, x) { return Math.min(m, x.at); }, Infinity);
+  var stuck = waiting.length && Date.now() - oldest > 3 * 60000;
+  $('qErr').classList.toggle('hide', !bad.length && !stuck);
+  $('qErr').innerHTML = (stuck ? '<div class="row"><span>⏳ ' + waiting.length + (waiting.length === 1 ? ' entry hasn\'t' : ' entries haven\'t') +
+      ' reached the sheet yet (oldest from ' + ago(oldest) + '). ' + (navigator.onLine === false ? 'No internet right now. ' : '') +
+      'They\'re safe on this ' + (DESK ? 'computer' : 'phone') + '.</span><span style="white-space:nowrap;"><a id="qSendNow">Send now</a></span></div>' : '') +
+    bad.map(function (x) {
     return '<div class="row"><span>⚠ Didn\'t save: ' + esc(x.p.item) + ', ' + money(x.amount) + '. ' + esc(x.msg || '') + '</span>' +
       '<span style="white-space:nowrap;"><a data-fix="' + x.appId + '">Fix</a><a data-drop="' + x.appId + '">Delete</a></span></div>';
   }).join('');
+  if ($('qSendNow')) $('qSendNow').onclick = function () { $('qSendNow').textContent = 'Sending…'; sending = false; inflight = null; retryWait = 5000; processQueue(); };
   $('qErr').querySelectorAll('[data-fix]').forEach(function (a) { a.onclick = function () { fixQueued(a.dataset.fix, bad); }; });
   $('qErr').querySelectorAll('[data-drop]').forEach(function (a) { a.onclick = function () {
     var x = bad.find(function (y) { return y.appId === a.dataset.drop; });
@@ -982,7 +1005,15 @@ function fixQueued(id, bad) {
 }
 window.addEventListener('online', function () { renderQueue(); processQueue(); });
 window.addEventListener('offline', function () { renderQueue(); });
-setInterval(processQueue, 30000);
+setInterval(processQueue, 20000);
+// safety net: if a send is somehow still "in progress" after a minute and a half, start over
+setInterval(function () {
+  if (sending && Date.now() - sendStart > 90000) { sending = false; inflight = null; processQueue(); }
+  renderQueue();
+}, 15000);
+$('sendChip').style.cursor = 'pointer';
+$('sendChip').title = 'Tap to send now';
+$('sendChip').onclick = function () { sending = false; inflight = null; retryWait = 5000; processQueue(); };
 
 /* ---------- clear: throw away what she started typing ---------- */
 $('clearBtn').onclick = function () {
